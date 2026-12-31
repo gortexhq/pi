@@ -117,6 +117,12 @@ The suites drive the extension through Pi's own `ExtensionRunner`;
 [docs/tests.md](docs/tests.md) explains the approach and the rules a suite
 follows.
 
+## Support Gortex
+
+We test the Pi extension on Linux, macOS and Windows.
+[Sponsor Gortex on GitHub](https://github.com/sponsors/zzet?metadata_campaign=gortex_pi_readme)
+to help cover those CI runs.
+
 ## License
 
 Apache License 2.0, the same license as
