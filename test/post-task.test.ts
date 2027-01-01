@@ -111,6 +111,17 @@ describe("a stop answered with something other than text", () => {
   }
 });
 
+describe("a stop that fails", () => {
+  it("settles without a message", async () => {
+    const harness = await connectedSession();
+    await answered(harness);
+    control.hookOutput = "not json";
+    assert.equal((await harness.settle()).continued, false);
+    assert.equal(envelopes("stop").length, 1);
+    assert.deepEqual(postTaskEntries(harness), []);
+  });
+});
+
 describe("a stop answered with terminal controls", () => {
   it("stores the diagnostics without them", async () => {
     const harness = await connectedSession();
@@ -189,6 +200,36 @@ describe("a continuation that never ran", () => {
   });
 });
 
+describe("a message queued while a continuation's stop ran", () => {
+  it("gets diagnostics of its own", async () => {
+    const harness = await connectedSession();
+    await answered(harness);
+    await harness.settle();
+    await harness.settle();
+    // Pi carries on with the queued message in the same run, so agent_settled never came.
+    harness.reply("Handled the follow-up.");
+    assert.equal((await harness.settle()).continued, true);
+    assert.deepEqual(envelopes("stop").map((e) => e.stop_hook_active), [false, true, false]);
+  });
+});
+
+describe("another extension's message at the end of the run", () => {
+  it("is kept beside the diagnostics", async () => {
+    const gortex = withConnectedTools(await loadFactory(0));
+    const harness = await gortexSession((pi, opts) => {
+      pi.on("agent_before_settle", (event) => ({
+        entries: [...event.entries, { type: "custom_message", customType: "other", content: "hi", display: true }],
+      }));
+      gortex(pi, opts);
+    });
+    control.hookDecisions = { stop: { additional_context: DIAGNOSTICS } };
+    await answered(harness);
+    await harness.settle();
+    const types = harness.session.buildContextEntries().flatMap((e) => (e.type === "custom_message" ? [e.customType] : []));
+    assert.deepEqual(types.slice(-2), ["other", "gortex-post-task"]);
+  });
+});
+
 describe("a session without graph tools", () => {
   it("sends no stop", async () => {
     const harness = await gortexSession(undefined, CONFIG, undefined, false);
@@ -214,6 +255,7 @@ describe("tool calls the diagnostics are scoped by", () => {
     assert.equal(result, undefined);
     const [call] = envelopes("tool_call");
     assert.equal(call?.record_only, true);
+    assert.equal(call?.session_id, harness.session.getSessionId());
     assert.equal(call?.tool_name, "Edit");
     assert.equal((call?.tool_input as { file_path?: string })?.file_path, "src/auth.ts");
   });
@@ -226,6 +268,26 @@ describe("tool calls the diagnostics are scoped by", () => {
     assert.equal(call?.is_gortex_tool, true);
     assert.equal(call?.record_only, true);
   });
+
+  it("include the calls a script makes with enforcement off", async () => {
+    const harness = await connectedSession({ ...CONFIG, enforce: false });
+    await harness.runner.emitToolCall({
+      type: "tool_call",
+      toolCallId: "nested",
+      parentToolCallId: "script",
+      toolName: "edit",
+      input: { path: "src/auth.ts" },
+    } as Parameters<Harness["runner"]["emitToolCall"]>[0]);
+    assert.equal(envelopes("tool_call").length, 1);
+  });
+
+  for (const enforce of [true, false]) {
+    it(`give Gortex 5 s each with enforcement ${enforce ? "on" : "off"}`, async () => {
+      const harness = await connectedSession({ ...CONFIG, enforce });
+      await harness.toolCall("edit", { path: "src/auth.ts" });
+      assert.deepEqual(control.hookCalls.map((call) => call.opts?.timeout), [5_000]);
+    });
+  }
 
   it("hold the run's end for 10 s at most when Gortex hangs", async (t) => {
     const harness = await connectedSession({ ...CONFIG, enforce: false });
@@ -285,6 +347,39 @@ describe("tool calls the diagnostics are scoped by", () => {
     held.open();
     await new Promise((r) => setImmediate(r));
     assert.equal(envelopes("tool_call").length, 2);
+  });
+
+  it("are recorded before Pi loads the extension again on /reload", async () => {
+    const harness = await connectedSession({ ...CONFIG, enforce: false });
+    const held = gate();
+    control.hookGate = held.promise;
+    await harness.toolCall("edit", { path: "src/a.ts" });
+    await harness.toolCall("edit", { path: "src/b.ts" });
+    const shutdown = harness.sessionShutdown("reload").then(() => envelopes("tool_call").length);
+    await new Promise((r) => setImmediate(r));
+    held.open();
+    assert.equal(await shutdown, 2);
+  });
+
+  it("hold a shutdown for 2 s at most when Gortex hangs", async (t) => {
+    const harness = await connectedSession({ ...CONFIG, enforce: false });
+    const held = gate();
+    control.hookGate = held.promise;
+    await harness.toolCall("edit", { path: "src/a.ts" });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let done = false;
+    const shutdown = harness.sessionShutdown("quit").then(() => {
+      done = true;
+    });
+    await new Promise((r) => setImmediate(r));
+    t.mock.timers.tick(1_999);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(done, false);
+    t.mock.timers.tick(1);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(done, true);
+    held.open();
+    await shutdown;
   });
 
   it("are recorded one at a time", async () => {

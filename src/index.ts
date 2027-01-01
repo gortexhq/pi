@@ -135,6 +135,9 @@ const POST_TASK_MESSAGE_TYPE = "gortex-post-task";
 // leaves ctx.signal unset in agent_before_settle.
 const POST_TASK_BUDGET_MS = 10_000;
 
+// How long calls still being recorded may hold a /reload, a session change or quitting.
+const SHUTDOWN_WAIT_MS = 2_000;
+
 /** Resolves true once `promise` has, false when `ms` passes first. */
 function resolvesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
@@ -374,6 +377,10 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
     const envelope = { ...toolCallEnvelope(event, ctx), record_only: true };
     recorded = recorded.then(() => callHook(config.hookArgv, deps, envelope));
   };
+  // The next instance has a queue of its own, so this one's must drain first.
+  pi.on("session_shutdown", async () => {
+    await resolvesWithin(recorded, SHUTDOWN_WAIT_MS);
+  });
 
   const enforceReadDiscipline = async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | void> => {
     const decision = await callHook(config.hookArgv, deps, toolCallEnvelope(event, ctx), ctx?.signal);
