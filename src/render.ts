@@ -1,7 +1,6 @@
 // How a gortex tool's result renders in Pi's TUI, layered over Pi's own MCP
 // renderer: an edit's diff drawn the way Pi draws its own edits, and the reply
-// stripped of terminal controls before it is drawn. Also how the post-task
-// diagnostics message is drawn in the transcript.
+// stripped of terminal controls before it is drawn.
 
 import { getMarkdownTheme, keyHint, renderDiff } from "@earendil-works/pi-coding-agent";
 import type { MessageRenderer, Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
@@ -25,7 +24,6 @@ export function sanitize(text: string): string {
   return text.replace(/\r\n?/g, "\n").replace(TERMINAL_CONTROLS, "");
 }
 
-/** contentText joins the text parts of a message's content. */
 export function contentText(content: string | readonly { type: string; text?: string }[]): string {
   if (typeof content === "string") return content;
   return content.map((c) => (c.type === "text" ? c.text : "")).filter(Boolean).join("\n");
@@ -138,11 +136,6 @@ export function gortexRenderers(toolName: string, next: () => ToolRenderers | un
   };
 }
 
-/**
- * renderPostTask draws the post-task diagnostics as Markdown in Pi's custom
- * message box, the way Pi draws a custom message itself, their first lines
- * until expanded.
- */
 export const renderPostTask: MessageRenderer = (message, { expanded }, theme) => {
   const body = sanitize(contentText(message.content)).trim().split("\n");
   const shown = expanded ? body : body.slice(0, POST_TASK_PREVIEW_LINES);

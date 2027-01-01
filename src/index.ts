@@ -16,6 +16,7 @@ import { resolveConfig } from "./config.ts";
 import type { GortexConfig, ResolveConfigOptions } from "./config.ts";
 import { watchEdits } from "./diff.ts";
 import { STOP_HOOK_TIMEOUT_MS, callHook, normalizeToolCall } from "./hook.ts";
+import type { PiEnvelope } from "./hook.ts";
 import {
   MIN_GORTEX_VERSION,
   TOOLS_READY_WAIT_MS,
@@ -128,12 +129,10 @@ function briefingInContext(ctx: ExtensionContext | undefined): boolean {
   }
 }
 
-/** Marks the post-task diagnostics, which the user sees too. */
 const POST_TASK_MESSAGE_TYPE = "gortex-post-task";
 
 const sessionIdOf = (ctx: ExtensionContext | undefined): string => ctx?.sessionManager?.getSessionId?.() ?? "";
 
-/** The text of the last assistant message, which Gortex checks for unbacked claims. */
 function lastAssistantText(messages: BoundaryContextPreview["contextMessages"]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
@@ -193,7 +192,6 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
   // Gortex's symbol hints for the prompt about to run, requested on `input`,
   // where the text is still the line the user typed.
   let pendingHints: Promise<string> | undefined;
-  // Set while the run that is ending was the continuation the diagnostics asked for.
   let postTaskContinued = false;
 
   // Settles once session_start has run on this instance. Armed at factory
@@ -346,9 +344,7 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
   // The top-level call each nested call in flight runs under.
   const roots = new Map<string, string>();
 
-  // Every tool call goes to the Go hook, which records the files it writes for
-  // the post-task diagnostics and, when enforcing, checks it.
-  const forwardToolCall = (event: ToolCallEvent, ctx: ExtensionContext, recordOnly: boolean) => {
+  const toolCallEnvelope = (event: ToolCallEvent, ctx: ExtensionContext): PiEnvelope => {
     const piName: string = (event as { toolName?: string })?.toolName ?? "";
     const piInput: Record<string, unknown> = (event?.input as Record<string, unknown>) ?? {};
     const gortexCall = isGortexTool(piName);
@@ -357,26 +353,26 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
     const norm = gortexCall
       ? { tool_name: bareToolName(piName), tool_input: piInput }
       : normalizeToolCall(piName, piInput);
-    return callHook(config.hookArgv, deps, {
+    return {
       event: "tool_call",
       tool_name: norm.tool_name,
       tool_input: norm.tool_input,
       cwd: ctx?.cwd ?? process.cwd(),
       session_id: sessionIdOf(ctx),
       is_gortex_tool: gortexCall,
-      ...(recordOnly ? { record_only: true } : {}),
-    }, ctx?.signal);
+    };
   };
 
-  // Records run one at a time, since Gortex rewrites the session's state for
-  // each, and the post-task diagnostics wait for the last.
+  // One at a time: Gortex before 0.64.14 can lose a file when records overlap.
   let recorded: Promise<unknown> = Promise.resolve();
   const recordToolCall = (event: ToolCallEvent, ctx: ExtensionContext): void => {
-    recorded = recorded.then(() => forwardToolCall(event, ctx, true));
+    // Built now, since Pi's ctx throws once the session is replaced.
+    const envelope = { ...toolCallEnvelope(event, ctx), record_only: true };
+    recorded = recorded.then(() => callHook(config.hookArgv, deps, envelope));
   };
 
   const enforceReadDiscipline = async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | void> => {
-    const decision = await forwardToolCall(event, ctx, false);
+    const decision = await callHook(config.hookArgv, deps, toolCallEnvelope(event, ctx), ctx?.signal);
 
     if (decision.block) {
       return { block: true, reason: decision.reason ?? "[Gortex] blocked: prefer graph tools." };
@@ -403,9 +399,6 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
     recordToolCall(event, ctx);
   });
 
-  // Pi's last chance to continue before it settles: Gortex checks the work
-  // this session did, and its findings go to the model for one more request.
-  // An aborted or failed run never reaches here with "completed".
   pi.on("agent_before_settle", async (event, ctx): Promise<AgentBeforeSettleEventResult | void> => {
     const active = postTaskContinued;
     postTaskContinued = false;
@@ -418,7 +411,7 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
       last_assistant_message: lastAssistantText(event.context.contextMessages),
       stop_hook_active: active,
     }, ctx?.signal, STOP_HOOK_TIMEOUT_MS);
-    // Pi has no loop guard of its own, so a continuation never asks for another.
+    // Pi does not limit continuations, so one never asks for another.
     if (active) return;
     const content = sanitize((decision.block ? decision.reason : decision.additional_context) ?? "").trim();
     if (!content) return;
@@ -431,7 +424,7 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
       continue: true,
     };
   });
-  // Pi will not continue past here, whether or not it ran the continuation.
+  // An aborted or cancelled continuation never reaches agent_before_settle.
   pi.on("agent_settled", () => {
     postTaskContinued = false;
   });

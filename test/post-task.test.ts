@@ -1,12 +1,10 @@
-// Post-task diagnostics: when a run completes, `gortex hook` gets a stop with
-// the agent's last reply, and whatever it finds goes back to the model for one
-// more request, shown in the transcript too.
+// Post-task diagnostics: a completed run sends `gortex hook` a stop, and its
+// findings go back to the model for one more request, shown in the transcript.
 //
-// Why this suite exists: Pi has no loop guard for a continuation, so the
-// extension is the only thing between a stop that always answers and a run
-// that never ends. The diagnostics are also scoped to the files this session
-// wrote, which Gortex only learns from forwarded tool calls, so a session with
-// enforcement off still has to forward them, and a stop must not outrun them.
+// Why this suite exists: Pi does not limit continuations, so a stop that always
+// answers would keep the run going forever without the extension's guard.
+// Gortex learns which files the session wrote only from forwarded tool calls,
+// so they must go out with enforcement off and be recorded before the stop.
 
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -55,7 +53,6 @@ async function connectedSession(config = CONFIG): Promise<Harness> {
   return harness;
 }
 
-/** A prompt the agent answered, ready to settle. */
 async function answered(harness: Harness, reply = REPLY): Promise<void> {
   await harness.prompt("fix the login redirect");
   harness.reply(reply);
@@ -145,7 +142,7 @@ describe("a continuation that never ran", () => {
     const harness = await connectedSession();
     await answered(harness);
     await harness.settle();
-    // Esc during the continuation: no settle sees it end, but Pi still settles.
+    // Pi skips agent_before_settle for an aborted run.
     await harness.settled();
     await answered(harness);
     await harness.settle();
@@ -162,7 +159,7 @@ describe("a continuation that never ran", () => {
     await answered(harness);
     assert.equal((await harness.settle()).continued, false);
     await harness.settled();
-    // A run Pi starts without a prompt, such as a message sent with triggerTurn.
+    // pi.sendMessage with triggerTurn starts a run without a prompt.
     harness.reply("Another reply.");
     await harness.settle();
     assert.deepEqual(envelopes("stop").map((e) => e.stop_hook_active), [false, false]);
@@ -212,7 +209,36 @@ describe("tool calls the diagnostics are scoped by", () => {
     assert.equal(envelopes("stop").length, 1);
   });
 
-  it("are recorded one at a time, since each rewrites the session's state", async () => {
+  it("are recorded after Esc, since the tools already ran", async () => {
+    const harness = await connectedSession({ ...CONFIG, enforce: false });
+    const held = gate();
+    control.hookGate = held.promise;
+    await harness.toolCall("edit", { path: "src/a.ts" });
+    await harness.toolCall("edit", { path: "src/b.ts" });
+    await new Promise((r) => setImmediate(r));
+    harness.abort();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(envelopes("tool_call").length, 1);
+    held.open();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(envelopes("tool_call").length, 2);
+    assert.ok(control.hookCalls.every((call) => !call.opts?.signal?.aborted));
+  });
+
+  it("are recorded when the session is replaced while they wait", async () => {
+    const harness = await connectedSession({ ...CONFIG, enforce: false });
+    const held = gate();
+    control.hookGate = held.promise;
+    await harness.toolCall("edit", { path: "src/a.ts" });
+    await harness.toolCall("edit", { path: "src/b.ts" });
+    await new Promise((r) => setImmediate(r));
+    harness.runner.invalidate();
+    held.open();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(envelopes("tool_call").length, 2);
+  });
+
+  it("are recorded one at a time", async () => {
     const harness = await connectedSession({ ...CONFIG, enforce: false });
     await answered(harness);
     const held = gate();

@@ -18,7 +18,6 @@ function theme(): void {
   themed = true;
 }
 
-/** visible strips a component's rows down to the text a user reads, without the box's padding. */
 function visible(rows: readonly string[]): string {
   return rows
     .map((row) => stripTerminalSequences(row).trim())
@@ -78,7 +77,6 @@ export function draw(
   return new Drawing(component);
 }
 
-/** drawMessage is the visible text of a custom message drawn the way Pi's transcript draws it. */
 export function drawMessage(message: Parameters<MessageRenderer>[0], renderer: MessageRenderer | undefined, expanded = false, width = 80): string {
   theme();
   const component = new CustomMessageComponent(message, renderer);

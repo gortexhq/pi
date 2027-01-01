@@ -89,15 +89,10 @@ export interface Harness {
   compact(keepFrom?: string | null): Promise<unknown>;
   session: SessionManager;
   toolCall(toolName: string, input: Record<string, unknown>): Promise<ToolCallEventResult | undefined>;
-  /** Stores an assistant reply in the session, as the agent loop does when a model call ends. */
   reply(text: string): void;
-  /**
-   * agent_before_settle, as Pi emits it when a run ends, with the drafts the
-   * handlers return committed to the session. `continued` is whether Pi would
-   * make one more model request.
-   */
-  settle(outcome?: AgentActivityOutcome): Promise<{ continued: boolean; valid: boolean }>;
-  /** agent_settled, as Pi emits it once a run ends and nothing will continue it. */
+  /** agent_before_settle, storing the entries its handlers return, as Pi does. */
+  settle(outcome?: AgentActivityOutcome): Promise<{ continued: boolean }>;
+  /** agent_settled. */
   settled(): Promise<unknown>;
   /** Aborts the signal handlers see on ctx.signal, as Esc does during a turn. */
   abort(): void;
@@ -317,8 +312,6 @@ function buildHarness(
       } as Parameters<SessionManager["appendMessage"]>[0]);
     },
     async settle(outcome = "completed") {
-      // As Pi does, the preview includes the drafts so far, and a model request
-      // can only follow a context that does not end on the assistant's reply.
       const result = await runner.emitBoundary({ type: "agent_before_settle", outcome }, (drafts) => {
         const contextMessages = [
           ...session.buildSessionContext().messages,
@@ -336,7 +329,7 @@ function buildHarness(
         if (draft.type !== "custom_message") continue;
         session.appendCustomMessageEntry(draft.customType, draft.content, draft.display, draft.details);
       }
-      return { continued: result.continue, valid: result.valid };
+      return { continued: result.continue && result.context.canContinue };
     },
     settled() {
       return runner.emit({ type: "agent_settled" } as Parameters<ExtensionRunner["emit"]>[0]);
