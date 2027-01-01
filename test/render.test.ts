@@ -95,4 +95,20 @@ describe("a Gortex call on Pi's built-in MCP as Pi draws it", () => {
     assert.doesNotMatch(drawing.expand().rows().join("\n"), CONTROLS);
     assert.match(drawing.text(), /ok then clear\nnext bell end$/);
   });
+
+  for (const [part, hostile] of [
+    ["path above a diff", { path: HOSTILE, diff: "+1 one", patch: "" }],
+    ["path beside a note", { path: HOSTILE, diff: "", patch: "", note: "binary file" }],
+    ["content", { path: "src/a.ts", diff: `+1 ${HOSTILE}`, patch: "" }],
+  ] as const) {
+    it(`strips terminal controls from a diff's ${part}`, () => {
+      const plain = { path: "src/b.ts", diff: "+1 two", patch: "" };
+      const drawing = draw(EDIT, renderers(EDIT), {}, harness.cwd).result({
+        content: [{ type: "text", text: "status: applied" }],
+        details: { diffs: [hostile, plain] },
+      });
+      assert.doesNotMatch(drawing.expand().rows().join("\n"), CONTROLS);
+      assert.match(drawing.text(), /ok then clear\n ?next bell end/);
+    });
+  }
 });
