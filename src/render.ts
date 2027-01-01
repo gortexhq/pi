@@ -137,12 +137,19 @@ export function gortexRenderers(toolName: string, next: () => ToolRenderers | un
 }
 
 export const renderPostTask: MessageRenderer = (message, { expanded }, theme) => {
-  const body = sanitize(contentText(message.content)).trim().split("\n");
-  const shown = expanded ? body : body.slice(0, POST_TASK_PREVIEW_LINES);
+  const markdown = new Markdown(contentText(message.content), 0, 0, getMarkdownTheme(), { color: (t) => theme.fg("customMessageText", t) });
+  const preview: Component = {
+    render(width) {
+      const rows = markdown.render(width);
+      const hidden = rows.length - POST_TASK_PREVIEW_LINES;
+      if (hidden <= 0) return rows;
+      return [...rows.slice(0, POST_TASK_PREVIEW_LINES), ...new Text(writeHint(theme, hidden, rows.length), 0, 0).render(width)];
+    },
+    invalidate: () => markdown.invalidate(),
+  };
   const box = new Box(1, 1, (t) => theme.bg("customMessageBg", t));
   box.addChild(new Text(theme.fg("customMessageLabel", theme.bold("Gortex")), 0, 0));
   box.addChild(new Spacer(1));
-  box.addChild(new Markdown(shown.join("\n"), 0, 0, getMarkdownTheme(), { color: (t) => theme.fg("customMessageText", t) }));
-  if (shown.length < body.length) box.addChild(new Text(writeHint(theme, body.length - shown.length, body.length), 0, 0));
+  box.addChild(expanded ? markdown : preview);
   return box;
 };

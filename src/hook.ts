@@ -2,6 +2,9 @@
 // each event is shelled out with an envelope on stdin and the decision read
 // back is applied.
 
+import { fileURLToPath } from "node:url";
+
+import { expandHome } from "./config.ts";
 import type { ExecFileOpts, ProcessDeps } from "./runtime.ts";
 
 /** The decision shape Go writes back (hooks.BridgeDecision). */
@@ -33,8 +36,14 @@ const HOOK_EXEC_OPTS: ExecFileOpts = {
   windowsHide: true,
 };
 
-/** Capped because Esc cannot cancel a stop: Pi leaves ctx.signal unset in agent_before_settle. */
-export const STOP_HOOK_TIMEOUT_MS = 10_000;
+const TEXT_FIELDS = ["reason", "additional_context", "orientation"];
+
+function parseDecision(reply: unknown): PiDecision {
+  if (typeof reply !== "object" || reply === null || Array.isArray(reply)) return {};
+  return Object.fromEntries(
+    Object.entries(reply).filter(([key, value]) => !TEXT_FIELDS.includes(key) || typeof value === "string"),
+  );
+}
 
 /**
  * callHook sends a normalized event envelope to `gortex hook --agent=pi` and
@@ -55,8 +64,7 @@ export async function callHook(
   try {
     const out = (await deps.execFile(bin, args, { ...HOOK_EXEC_OPTS, timeout, input: JSON.stringify(envelope), signal })).trim();
     if (!out) return {};
-    const decision: unknown = JSON.parse(out);
-    return typeof decision === "object" && decision !== null && !Array.isArray(decision) ? (decision as PiDecision) : {};
+    return parseDecision(JSON.parse(out));
   } catch {
     return {};
   }
@@ -91,6 +99,16 @@ function firstString(obj: Record<string, unknown>, keys: string[]): string | und
   return undefined;
 }
 
+/** A path as Pi's tools resolve it: Gortex would take `~` and `file://` literally. */
+function hostPath(path: string): string {
+  if (!path.startsWith("file://")) return expandHome(path);
+  try {
+    return fileURLToPath(path);
+  } catch {
+    return path;
+  }
+}
+
 export function normalizeToolCall(
   piName: string,
   piInput: Record<string, unknown>,
@@ -98,7 +116,8 @@ export function normalizeToolCall(
   const canonical = toolNameMap[piName.toLowerCase()] ?? piName;
   const out: Record<string, unknown> = { ...piInput };
 
-  const path = firstString(piInput, ["file_path", "path", "file", "filepath", "absolute_path"]);
+  const given = firstString(piInput, ["file_path", "path", "file", "filepath", "absolute_path"]);
+  const path = given === undefined ? undefined : hostPath(given);
   if (path !== undefined) out.file_path = path;
 
   let pattern = firstString(piInput, ["pattern", "glob", "query", "regex", "name"]);

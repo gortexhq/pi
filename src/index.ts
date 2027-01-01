@@ -15,7 +15,7 @@ import type {
 import { resolveConfig } from "./config.ts";
 import type { GortexConfig, ResolveConfigOptions } from "./config.ts";
 import { watchEdits } from "./diff.ts";
-import { STOP_HOOK_TIMEOUT_MS, callHook, normalizeToolCall } from "./hook.ts";
+import { callHook, normalizeToolCall } from "./hook.ts";
 import type { PiEnvelope } from "./hook.ts";
 import {
   MIN_GORTEX_VERSION,
@@ -131,6 +131,22 @@ function briefingInContext(ctx: ExtensionContext | undefined): boolean {
 
 const POST_TASK_MESSAGE_TYPE = "gortex-post-task";
 
+// How long Gortex may hold the end of a run. Esc cannot cut it short, since Pi
+// leaves ctx.signal unset in agent_before_settle.
+const POST_TASK_BUDGET_MS = 10_000;
+
+/** Resolves true once `promise` has, false when `ms` passes first. */
+function resolvesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    (timer as { unref?: () => void })?.unref?.();
+    void promise.then(() => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
+
 const sessionIdOf = (ctx: ExtensionContext | undefined): string => ctx?.sessionManager?.getSessionId?.() ?? "";
 
 function lastAssistantText(messages: BoundaryContextPreview["contextMessages"]): string {
@@ -204,18 +220,6 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
     markStarted = resolve;
   });
 
-  // Resolves true once session_start has run, false when the cap expired first.
-  function waitForSession(ms: number): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), ms);
-      (timer as { unref?: () => void })?.unref?.();
-      void sessionStarted.then(() => {
-        clearTimeout(timer);
-        resolve(true);
-      });
-    });
-  }
-
   pi.on("session_start", (_event, ctx) => {
     try {
       startSession(ctx);
@@ -271,7 +275,7 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
     startupHookRan = true; // before the first await, so a second turn can't race in
     // Pi awaits each listener, so this holds the turn until session_start has
     // run and Pi has registered the gortex tools (or a cap expires).
-    const started = await waitForSession(readyWaitMs);
+    const started = await resolvesWithin(sessionStarted, readyWaitMs);
     const ready = started && toolsExpected ? await waitForGortexTools(pi, toolsReadyWaitMs) : started;
     toolsSettled = true;
     const decision = await callHook(config.hookArgv, deps, {
@@ -319,7 +323,7 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
   pi.on("input", (event, ctx) => {
     if (event.streamingBehavior) return;
     pendingHints = (async () => {
-      await waitForSession(readyWaitMs);
+      await resolvesWithin(sessionStarted, readyWaitMs);
       if (!graphToolsPossible()) return "";
       const decision = await callHook(config.hookArgv, deps, {
         event: "prompt",
@@ -403,14 +407,16 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
     const active = postTaskContinued;
     postTaskContinued = false;
     if (event.outcome !== "completed" || !graphToolsPossible()) return;
-    await recorded;
+    const began = performance.now();
+    if (!(await resolvesWithin(recorded, POST_TASK_BUDGET_MS))) return;
+    const left = Math.max(1, Math.ceil(POST_TASK_BUDGET_MS - (performance.now() - began)));
     const decision = await callHook(config.hookArgv, deps, {
       event: "stop",
       cwd: ctx?.cwd ?? process.cwd(),
       session_id: sessionIdOf(ctx),
       last_assistant_message: lastAssistantText(event.context.contextMessages),
       stop_hook_active: active,
-    }, ctx?.signal, STOP_HOOK_TIMEOUT_MS);
+    }, ctx?.signal, left);
     // Pi does not limit continuations, so one never asks for another.
     if (active) return;
     const content = sanitize((decision.block ? decision.reason : decision.additional_context) ?? "").trim();

@@ -9,7 +9,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 
-import { STOP_HOOK_TIMEOUT_MS } from "../src/hook.ts";
 import { loadFactory } from "./support/subject.ts";
 import { assertNoRunnerErrors } from "./support/runner.ts";
 import type { Harness } from "./support/runner.ts";
@@ -79,9 +78,10 @@ describe("a completed run", () => {
     assert.equal(stop?.stop_hook_active, false);
   });
 
-  it("gives the stop the longer post-task budget", () => {
+  it("gives the stop more than a tool call's 5 s, and at most 10 s", () => {
     const call = control.hookCalls.find((c) => JSON.parse(c.input ?? "{}").event === "stop");
-    assert.equal(call?.opts?.timeout, STOP_HOOK_TIMEOUT_MS);
+    const timeout = call?.opts?.timeout ?? 0;
+    assert.ok(timeout > 5_000 && timeout <= 10_000, `${timeout}`);
   });
 
   it("continues with the diagnostics, shown to the user and kept for the model", () => {
@@ -93,8 +93,31 @@ describe("a completed run", () => {
 
   it("marks the next stop as following its own continuation, and settles there", () => {
     assert.equal(envelopes("stop")[1]?.stop_hook_active, true);
+    assert.equal(envelopes("stop")[1]?.last_assistant_message, "Checked the diagnostics, nothing else to change.");
     assert.equal(second.continued, false);
     assert.equal(postTaskEntries(harness).length, 1);
+  });
+});
+
+describe("a stop answered with something other than text", () => {
+  for (const decision of [{ additional_context: 5 }, { additional_context: ["a"] }, { block: true, reason: { m: 1 } }]) {
+    it(`settles on ${JSON.stringify(decision)}`, async () => {
+      const harness = await connectedSession();
+      control.hookDecisions = { stop: decision };
+      await answered(harness);
+      assert.equal((await harness.settle()).continued, false);
+      assert.deepEqual(harness.errors, []);
+    });
+  }
+});
+
+describe("a stop answered with terminal controls", () => {
+  it("stores the diagnostics without them", async () => {
+    const harness = await connectedSession();
+    control.hookDecisions = { stop: { additional_context: "ok\x1b]0;PWNED\x07 then\x1b[2J done" } };
+    await answered(harness);
+    await harness.settle();
+    assert.equal(postTaskEntries(harness)[0]?.content, "ok then done");
   });
 });
 
@@ -193,6 +216,32 @@ describe("tool calls the diagnostics are scoped by", () => {
     assert.equal(call?.record_only, true);
     assert.equal(call?.tool_name, "Edit");
     assert.equal((call?.tool_input as { file_path?: string })?.file_path, "src/auth.ts");
+  });
+
+  it("name a Gortex edit as Gortex's own with enforcement off", async () => {
+    const harness = await connectedSession({ ...CONFIG, enforce: false });
+    await harness.toolCall("mcp__gortex__edit", { operation: "file" });
+    const [call] = envelopes("tool_call");
+    assert.equal(call?.tool_name, "edit");
+    assert.equal(call?.is_gortex_tool, true);
+    assert.equal(call?.record_only, true);
+  });
+
+  it("hold the run's end for 10 s at most when Gortex hangs", async (t) => {
+    const harness = await connectedSession({ ...CONFIG, enforce: false });
+    await answered(harness);
+    const held = gate();
+    control.hookGate = held.promise;
+    for (const path of ["a.ts", "b.ts", "c.ts"]) await harness.toolCall("edit", { path });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const settling = harness.settle();
+    await new Promise((r) => setImmediate(r));
+    t.mock.timers.tick(10_000);
+    const settled = await Promise.race([settling, new Promise<"hung">((r) => setImmediate(() => setImmediate(() => r("hung"))))]);
+    held.open();
+    await settling;
+    assert.deepEqual(settled, { continued: false });
+    assert.deepEqual(envelopes("stop"), []);
   });
 
   it("are recorded before the stop goes out", async () => {
@@ -294,9 +343,10 @@ describe("the diagnostics in the transcript", () => {
     assert.doesNotMatch(text, /more lines/);
   });
 
-  it("strips terminal controls the daemon text carries", () => {
-    const text = draw("ok\x1b]0;PWNED\x07 then\x1b[2J done");
-    assert.match(text, /ok then done/);
-    assert.doesNotMatch(text, /PWNED/);
+  it("collapses one long line too", () => {
+    const text = draw(Array.from({ length: 300 }, (_, i) => `symbol${i}`).join(", "));
+    assert.equal(text.split("\n").length, 9);
+    assert.match(text, /more lines/);
+    assert.doesNotMatch(text, /symbol299/);
   });
 });
