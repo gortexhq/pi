@@ -363,6 +363,15 @@ describe("a daemon older than the floor across turns", () => {
   });
 });
 
+describe("the last daemon without post-task diagnostics", () => {
+  it("is reported", async () => {
+    const briefing = `✓ Gortex daemon ready (v0.64.11, uptime 5s).\n\n${ORIENTATION}`;
+    const harness = await gortexSession(withConnectedTools(await loadFactory(0)), CONFIG, briefing);
+    await harness.turn();
+    assert.equal(harness.notifications.length, 1);
+  });
+});
+
 describe("a daemon at exactly the floor", () => {
   it("warns nobody", async () => {
     const briefing = `✓ Gortex daemon ready (v${MIN_GORTEX_VERSION}, uptime 5s).\n\n${ORIENTATION}`;

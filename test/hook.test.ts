@@ -12,7 +12,7 @@ import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -74,6 +74,19 @@ describe("tool-call normalization", () => {
       assert.deepEqual(normalizeToolCall(tool, input).tool_input, { ...input, ...added });
     });
   }
+});
+
+describe("a path Pi resolves before it opens the file", () => {
+  it("reaches Gortex as the file Pi opens", () => {
+    const file = path.join(homedir(), "repo", "a.ts");
+    for (const given of ["~/repo/a.ts", pathToFileURL(file).href]) {
+      assert.equal(normalizeToolCall("edit", { path: given }).tool_input.file_path, file, given);
+    }
+  });
+
+  it("is left alone when it is not a valid file URL", () => {
+    assert.equal(normalizeToolCall("edit", { path: "file://%" }).tool_input.file_path, "file://%");
+  });
 });
 
 describe("a hook reply that is not a decision", () => {

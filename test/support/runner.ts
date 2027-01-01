@@ -25,6 +25,8 @@ import {
   discoverAndLoadExtensions,
 } from "@earendil-works/pi-coding-agent";
 import type {
+  AgentActivityOutcome,
+  BoundaryContextPreview,
   Extension,
   ExtensionActions,
   ExtensionContextActions,
@@ -87,6 +89,11 @@ export interface Harness {
   compact(keepFrom?: string | null): Promise<unknown>;
   session: SessionManager;
   toolCall(toolName: string, input: Record<string, unknown>): Promise<ToolCallEventResult | undefined>;
+  reply(text: string): void;
+  /** agent_before_settle, storing the entries its handlers return, as Pi does. */
+  settle(outcome?: AgentActivityOutcome): Promise<{ continued: boolean }>;
+  /** agent_settled. */
+  settled(): Promise<unknown>;
   /** Aborts the signal handlers see on ctx.signal, as Esc does during a turn. */
   abort(): void;
   tools(): string[];
@@ -291,6 +298,41 @@ function buildHarness(
     },
     toolCall(toolName, input) {
       return runner.emitToolCall({ type: "tool_call", toolName, input } as Parameters<ExtensionRunner["emitToolCall"]>[0]);
+    },
+    reply(text) {
+      session.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text }],
+        api: "faux",
+        provider: "faux",
+        model: "faux",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop",
+        timestamp: Date.now(),
+      } as Parameters<SessionManager["appendMessage"]>[0]);
+    },
+    async settle(outcome = "completed") {
+      const result = await runner.emitBoundary({ type: "agent_before_settle", outcome }, (drafts) => {
+        const contextMessages = [
+          ...session.buildSessionContext().messages,
+          ...drafts.filter((draft) => draft.type === "custom_message").map((draft) => ({ role: "custom", ...draft })),
+        ] as BoundaryContextPreview["contextMessages"];
+        return {
+          contextEntries: [],
+          contextMessages,
+          llmMessages: [],
+          pendingMessages: [],
+          canContinue: contextMessages.at(-1)?.role !== "assistant",
+        };
+      });
+      for (const draft of result.entries) {
+        if (draft.type !== "custom_message") continue;
+        session.appendCustomMessageEntry(draft.customType, draft.content, draft.display, draft.details);
+      }
+      return { continued: result.continue && result.context.canContinue };
+    },
+    settled() {
+      return runner.emit({ type: "agent_settled" } as Parameters<ExtensionRunner["emit"]>[0]);
     },
     abort() {
       controller.abort();

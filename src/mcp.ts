@@ -19,9 +19,8 @@ const SERVER_DESCRIPTION =
 // wedged daemon can't hang the agent turn forever. Pi's default is a minute.
 const CALL_TIMEOUT_S = 600;
 
-// Floor for the daemon: older ones serve a fixed tool facade that the
-// extension's briefing and tool names do not match.
-export const MIN_GORTEX_VERSION = "0.61.2";
+// Older versions answer a stop with nothing and ignore record_only.
+export const MIN_GORTEX_VERSION = "0.64.12";
 
 /**
  * Dotted-numeric comparison, prerelease and build suffixes ignored, since the

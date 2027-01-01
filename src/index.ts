@@ -3,7 +3,9 @@
 // the hook bridge. See docs/architecture.md for the design.
 
 import type {
+  AgentBeforeSettleEventResult,
   BeforeAgentStartEventResult,
+  BoundaryContextPreview,
   ExtensionAPI,
   ExtensionContext,
   ToolCallEvent,
@@ -14,6 +16,7 @@ import { resolveConfig } from "./config.ts";
 import type { GortexConfig, ResolveConfigOptions } from "./config.ts";
 import { watchEdits } from "./diff.ts";
 import { callHook, normalizeToolCall } from "./hook.ts";
+import type { PiEnvelope } from "./hook.ts";
 import {
   MIN_GORTEX_VERSION,
   TOOLS_READY_WAIT_MS,
@@ -28,7 +31,7 @@ import {
   supportsMcp,
   waitForGortexTools,
 } from "./mcp.ts";
-import { gortexRenderers } from "./render.ts";
+import { contentText, gortexRenderers, renderPostTask, sanitize } from "./render.ts";
 import { nodeProcessDeps } from "./runtime.ts";
 import type { ProcessDeps } from "./runtime.ts";
 
@@ -126,6 +129,37 @@ function briefingInContext(ctx: ExtensionContext | undefined): boolean {
   }
 }
 
+const POST_TASK_MESSAGE_TYPE = "gortex-post-task";
+
+// How long Gortex may hold the end of a run. Esc cannot cut it short, since Pi
+// leaves ctx.signal unset in agent_before_settle.
+const POST_TASK_BUDGET_MS = 10_000;
+
+// How long calls still being recorded may hold a /reload, a session change or quitting.
+const SHUTDOWN_WAIT_MS = 2_000;
+
+/** Resolves true once `promise` has, false when `ms` passes first. */
+function resolvesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    (timer as { unref?: () => void })?.unref?.();
+    void promise.then(() => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
+
+const sessionIdOf = (ctx: ExtensionContext | undefined): string => ctx?.sessionManager?.getSessionId?.() ?? "";
+
+function lastAssistantText(messages: BoundaryContextPreview["contextMessages"]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.role === "assistant") return contentText(message.content);
+  }
+  return "";
+}
+
 /** Test seams. Pi itself calls the factory with the `pi` object alone. */
 export interface GortexExtensionOptions {
   /** Fixed configuration; resolveConfig() runs per session when this is absent. */
@@ -177,6 +211,7 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
   // Gortex's symbol hints for the prompt about to run, requested on `input`,
   // where the text is still the line the user typed.
   let pendingHints: Promise<string> | undefined;
+  let postTaskContinued = false;
 
   // Settles once session_start has run on this instance. Armed at factory
   // time, because every session builds a fresh instance before its
@@ -187,18 +222,6 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
   const sessionStarted = new Promise<void>((resolve) => {
     markStarted = resolve;
   });
-
-  // Resolves true once session_start has run, false when the cap expired first.
-  function waitForSession(ms: number): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), ms);
-      (timer as { unref?: () => void })?.unref?.();
-      void sessionStarted.then(() => {
-        clearTimeout(timer);
-        resolve(true);
-      });
-    });
-  }
 
   pi.on("session_start", (_event, ctx) => {
     try {
@@ -255,7 +278,7 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
     startupHookRan = true; // before the first await, so a second turn can't race in
     // Pi awaits each listener, so this holds the turn until session_start has
     // run and Pi has registered the gortex tools (or a cap expires).
-    const started = await waitForSession(readyWaitMs);
+    const started = await resolvesWithin(sessionStarted, readyWaitMs);
     const ready = started && toolsExpected ? await waitForGortexTools(pi, toolsReadyWaitMs) : started;
     toolsSettled = true;
     const decision = await callHook(config.hookArgv, deps, {
@@ -303,13 +326,13 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
   pi.on("input", (event, ctx) => {
     if (event.streamingBehavior) return;
     pendingHints = (async () => {
-      await waitForSession(readyWaitMs);
+      await resolvesWithin(sessionStarted, readyWaitMs);
       if (!graphToolsPossible()) return "";
       const decision = await callHook(config.hookArgv, deps, {
         event: "prompt",
         prompt: event.text,
         cwd: ctx?.cwd ?? process.cwd(),
-        session_id: ctx?.sessionManager?.getSessionId?.() ?? "",
+        session_id: sessionIdOf(ctx),
       });
       return decision.additional_context ?? "";
     })();
@@ -328,8 +351,7 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
   // The top-level call each nested call in flight runs under.
   const roots = new Map<string, string>();
 
-  // Enforcement: every non-Gortex tool call is checked against the Go hook.
-  const enforceReadDiscipline = async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | void> => {
+  const toolCallEnvelope = (event: ToolCallEvent, ctx: ExtensionContext): PiEnvelope => {
     const piName: string = (event as { toolName?: string })?.toolName ?? "";
     const piInput: Record<string, unknown> = (event?.input as Record<string, unknown>) ?? {};
     const gortexCall = isGortexTool(piName);
@@ -338,14 +360,30 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
     const norm = gortexCall
       ? { tool_name: bareToolName(piName), tool_input: piInput }
       : normalizeToolCall(piName, piInput);
-    const decision = await callHook(config.hookArgv, deps, {
+    return {
       event: "tool_call",
       tool_name: norm.tool_name,
       tool_input: norm.tool_input,
       cwd: ctx?.cwd ?? process.cwd(),
-      session_id: (ctx as { sessionManager?: { sessionId?: string } })?.sessionManager?.sessionId ?? "",
+      session_id: sessionIdOf(ctx),
       is_gortex_tool: gortexCall,
-    }, ctx?.signal);
+    };
+  };
+
+  // One at a time: Gortex before 0.64.14 can lose a file when records overlap.
+  let recorded: Promise<unknown> = Promise.resolve();
+  const recordToolCall = (event: ToolCallEvent, ctx: ExtensionContext): void => {
+    // Built now, since Pi's ctx throws once the session is replaced.
+    const envelope = { ...toolCallEnvelope(event, ctx), record_only: true };
+    recorded = recorded.then(() => callHook(config.hookArgv, deps, envelope));
+  };
+  // The next instance has a queue of its own, so this one's must drain first.
+  pi.on("session_shutdown", async () => {
+    await resolvesWithin(recorded, SHUTDOWN_WAIT_MS);
+  });
+
+  const enforceReadDiscipline = async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | void> => {
+    const decision = await callHook(config.hookArgv, deps, toolCallEnvelope(event, ctx), ctx?.signal);
 
     if (decision.block) {
       return { block: true, reason: decision.reason ?? "[Gortex] blocked: prefer graph tools." };
@@ -366,9 +404,43 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
   const graphToolsPossible = (): boolean =>
     gortexToolsReady(pi) || (!toolsSettled && toolsExpected);
   // Registered unconditionally, since a session's own sidecar can turn enforcement on.
-  pi.on("tool_call", (event, ctx) =>
-    config.enforce && graphToolsPossible() ? enforceReadDiscipline(event, ctx) : undefined,
-  );
+  pi.on("tool_call", (event, ctx) => {
+    if (!graphToolsPossible()) return;
+    if (config.enforce) return enforceReadDiscipline(event, ctx);
+    recordToolCall(event, ctx);
+  });
+
+  pi.on("agent_before_settle", async (event, ctx): Promise<AgentBeforeSettleEventResult | void> => {
+    const active = postTaskContinued;
+    postTaskContinued = false;
+    if (event.outcome !== "completed" || !graphToolsPossible()) return;
+    const began = performance.now();
+    if (!(await resolvesWithin(recorded, POST_TASK_BUDGET_MS))) return;
+    const left = Math.max(1, Math.ceil(POST_TASK_BUDGET_MS - (performance.now() - began)));
+    const decision = await callHook(config.hookArgv, deps, {
+      event: "stop",
+      cwd: ctx?.cwd ?? process.cwd(),
+      session_id: sessionIdOf(ctx),
+      last_assistant_message: lastAssistantText(event.context.contextMessages),
+      stop_hook_active: active,
+    }, ctx?.signal, left);
+    // Pi does not limit continuations, so one never asks for another.
+    if (active) return;
+    const content = sanitize((decision.block ? decision.reason : decision.additional_context) ?? "").trim();
+    if (!content) return;
+    postTaskContinued = true;
+    return {
+      entries: [
+        ...event.entries,
+        { type: "custom_message", customType: POST_TASK_MESSAGE_TYPE, content, display: true, details: { blocked: decision.block === true } },
+      ],
+      continue: true,
+    };
+  });
+  // An aborted or cancelled continuation never reaches agent_before_settle.
+  pi.on("agent_settled", () => {
+    postTaskContinued = false;
+  });
 
   pi.on("tool_result", (event) => {
     const text = guidance.get(event.toolCallId);
@@ -390,5 +462,10 @@ export default function gortexExtension(pi: ExtensionAPI, options: GortexExtensi
     (pi as Partial<Pick<ExtensionAPI, "registerToolRenderer">>).registerToolRenderer?.(gortexRenderers);
   } catch {
     // drawing diffs is optional
+  }
+  try {
+    pi.registerMessageRenderer(POST_TASK_MESSAGE_TYPE, renderPostTask);
+  } catch {
+    // Pi's default box draws it otherwise
   }
 }
