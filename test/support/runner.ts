@@ -253,7 +253,7 @@ function buildHarness(
     },
     session,
     async turn(prompt = "go") {
-      const result = await runner.emitBeforeAgentStart(prompt, undefined, {} as never);
+      const result = await runner.emitBeforeAgentStart({ messageType: "user", prompt }, {} as never);
       session.appendMessage({ role: "user", content: prompt, timestamp: Date.now() });
       for (const message of result.messages) {
         session.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);

@@ -37,7 +37,7 @@ export class Drawing {
   }
 
   /** rows are the raw terminal rows, escapes included. */
-  rows(width = 80): string[] {
+  rows(width = 80): readonly string[] {
     return this.component.render(width);
   }
 
