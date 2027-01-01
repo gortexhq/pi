@@ -19,7 +19,7 @@ function theme(): void {
 }
 
 /** visible strips a component's rows down to the text a user reads, without the box's padding. */
-function visible(rows: string[]): string {
+function visible(rows: readonly string[]): string {
   return rows
     .map((row) => stripTerminalSequences(row).trim())
     .join("\n")
