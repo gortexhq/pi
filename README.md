@@ -39,7 +39,7 @@ See [docs/architecture.md](docs/architecture.md) for how it works.
 ## Requirements
 
 - **Node 24+**, **Pi 1.0+** with its built-in MCP loaded (not `--no-mcp`)
-- **The `gortex` binary** on `PATH`, **v0.61.2 or newer**. See
+- **The `gortex` binary** on `PATH`, **v0.64.12 or newer**. See
   [Gortex installation](https://github.com/zzet/gortex/blob/main/docs/installation.md).
   `gortex mcp` starts the shared daemon itself, and the extension never blocks
   Pi's startup on it. It warns you on the first turn when the daemon is older
