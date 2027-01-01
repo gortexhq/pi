@@ -29,7 +29,8 @@ and read discipline goes through `gortex hook`.
   current repository.
 - **Points each prompt at relevant code.** A prompt typed while Pi is idle is
   sent to Gortex, and the graph symbols it finds relevant ride the turn as a
-  hidden message.
+  hidden message. Gortex matches symbol names, so a prompt that is a full
+  sentence usually gets none.
 - **Checks the work when the agent finishes.** Gortex's post-task diagnostics
   (impact, tests, guards, contracts) for the files the session wrote go back
   to the model for one more request, and show in the transcript.
